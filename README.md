@@ -6,17 +6,65 @@ Find IPv4 hosts and domains that are compatible with **VLESS + XHTTP + REALITY**
 
 ## Build
 
-Requires Go 1.22 or newer.
+Requires [Go 1.22 or newer](https://go.dev/dl/) and `git`. The scanner is written in pure Go, so `CGO_ENABLED=0` produces a single statically linked binary with no runtime dependencies.
+
+### Windows
+
+Clone the repository and build in PowerShell:
+
+```powershell
+git clone https://github.com/orevalord/reality-scanner.git
+cd reality-scanner
+$env:CGO_ENABLED = "0"
+go build -o reality-scanner.exe .
+.\reality-scanner.exe --help
+```
+
+In `cmd.exe`, use `set` instead of the PowerShell assignment:
+
+```bat
+git clone https://github.com/orevalord/reality-scanner.git
+cd reality-scanner
+set CGO_ENABLED=0
+go build -o reality-scanner.exe .
+reality-scanner.exe --help
+```
+
+### Linux
 
 ```bash
+git clone https://github.com/orevalord/reality-scanner.git
+cd reality-scanner
 CGO_ENABLED=0 go build -o reality-scanner .
+./reality-scanner --help
 ```
 
-Cross-compile for a Linux VPS from Windows or macOS:
+If you already have the source directory, skip `git clone` and run the build commands inside it. Dependencies are downloaded automatically on the first build; `go mod download` can be run beforehand.
+
+### Cross-compilation
+
+Because the scanner does not use cgo, you can build for another OS and architecture without a C toolchain.
+
+Linux (`amd64`) from Windows PowerShell:
+
+```powershell
+$env:GOOS = "linux"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
+go build -o reality-scanner-linux-amd64 .
+```
+
+Linux (`amd64`) from Linux or macOS:
 
 ```bash
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o reality-scanner .
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o reality-scanner-linux-amd64 .
 ```
+
+Windows (`amd64`) from Linux or macOS:
+
+```bash
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o reality-scanner.exe .
+```
+
+Replace `amd64` with `arm64` for ARM-based machines and servers.
 
 The program uses these modules:
 
@@ -42,6 +90,8 @@ The program uses these modules:
 # Save full results
 ./reality-scanner --target 89.110.94.0/24 --csv results.csv --json results.json
 ```
+
+On Windows, run `.\reality-scanner.exe` with the same flags.
 
 ## Flags
 
