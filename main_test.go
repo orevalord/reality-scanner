@@ -92,6 +92,99 @@ func TestCIDRRange(t *testing.T) {
 	}
 }
 
+func TestParseTargets(t *testing.T) {
+	tests := []struct {
+		name       string
+		spec       string
+		wantCount  uint64
+		wantRanges []ipRange
+		wantErr    bool
+	}{
+		{
+			name:       "single ip",
+			spec:       "192.0.2.5",
+			wantCount:  1,
+			wantRanges: []ipRange{{0xC0000205, 0xC0000205}},
+		},
+		{
+			name:       "cidr",
+			spec:       "192.0.2.0/30",
+			wantCount:  2,
+			wantRanges: []ipRange{{0xC0000201, 0xC0000202}},
+		},
+		{
+			name:       "static cidr /31",
+			spec:       "192.0.2.0/31",
+			wantCount:  2,
+			wantRanges: []ipRange{{0xC0000200, 0xC0000201}},
+		},
+		{
+			name:       "inclusive range",
+			spec:       "192.0.2.10-192.0.2.12",
+			wantCount:  3,
+			wantRanges: []ipRange{{0xC000020A, 0xC000020C}},
+		},
+		{
+			name:       "comma list with overlap merges",
+			spec:       "192.0.2.10-192.0.2.12, 192.0.2.12-192.0.2.13, 192.0.2.100",
+			wantCount:  5,
+			wantRanges: []ipRange{{0xC000020A, 0xC000020D}, {0xC0000264, 0xC0000264}},
+		},
+		{
+			name:       "adjacent ranges merge",
+			spec:       "192.0.2.1-192.0.2.2;192.0.2.3-192.0.2.4",
+			wantCount:  4,
+			wantRanges: []ipRange{{0xC0000201, 0xC0000204}},
+		},
+		{
+			name:    "range reversed",
+			spec:    "192.0.2.10-192.0.2.1",
+			wantErr: true,
+		},
+		{
+			name:    "invalid ip",
+			spec:    "300.1.1.1",
+			wantErr: true,
+		},
+		{
+			name:    "ipv6 rejected",
+			spec:    "2001:db8::1",
+			wantErr: true,
+		},
+		{
+			name:    "invalid list token",
+			spec:    "192.0.2.1,not-an-ip",
+			wantErr: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ranges, err := parseTargets(test.spec)
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("parseTargets(%q) succeeded, want error", test.spec)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseTargets(%q) error: %v", test.spec, err)
+			}
+			ranges = mergeRanges(ranges)
+			if got := rangesTotal(ranges); got != test.wantCount {
+				t.Fatalf("total = %d, want %d", got, test.wantCount)
+			}
+			if len(ranges) != len(test.wantRanges) {
+				t.Fatalf("ranges = %+v, want %+v", ranges, test.wantRanges)
+			}
+			for i := range ranges {
+				if ranges[i] != test.wantRanges[i] {
+					t.Fatalf("ranges = %+v, want %+v", ranges, test.wantRanges)
+				}
+			}
+		})
+	}
+}
+
 func TestClassify(t *testing.T) {
 	tests := []struct {
 		name string

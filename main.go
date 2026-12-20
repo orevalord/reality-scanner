@@ -15,16 +15,20 @@ const version = "2.0.0"
 
 // Options holds every command-line setting in a form that the scanner uses.
 type Options struct {
-	Target   string
-	Expand   int
-	Threads  int
-	Timeout  time.Duration
-	Top      int
-	Port     int
-	All      bool
-	CSVPath  string
-	JSONPath string
-	NoIndex  bool
+	Target       string
+	Expand       int
+	Threads      int
+	Timeout      time.Duration
+	Top          int
+	Port         int
+	All          bool
+	CSVPath      string
+	JSONPath     string
+	NoIndex      bool
+	GoogleKey    string
+	GoogleCX     string
+	YandexKey    string
+	YandexFolder string
 }
 
 func main() {
@@ -113,7 +117,7 @@ func parseOptions() (Options, error) {
 	var opt Options
 	var timeoutMs int
 
-	flag.StringVar(&opt.Target, "target", "", "target IPv4 address or CIDR subnet; empty means auto-detect")
+	flag.StringVar(&opt.Target, "target", "", "target IPv4 address, CIDR, range A-B, or comma-separated list; empty means auto-detect")
 	flag.IntVar(&opt.Expand, "expand", 0, "number of adjacent /24 subnets to scan in both directions")
 	flag.IntVar(&opt.Threads, "thread", 16, "number of concurrent workers (1-512)")
 	flag.IntVar(&timeoutMs, "timeout", 3000, "network timeout in milliseconds")
@@ -123,6 +127,10 @@ func parseOptions() (Options, error) {
 	flag.StringVar(&opt.CSVPath, "csv", "", "write full results to a CSV file")
 	flag.StringVar(&opt.JSONPath, "json", "", "write full results to a JSON file")
 	flag.BoolVar(&opt.NoIndex, "no-index", false, "disable Google and Yandex index checks")
+	flag.StringVar(&opt.GoogleKey, "google-key", os.Getenv("GOOGLE_API_KEY"), "Google Custom Search API key (env GOOGLE_API_KEY)")
+	flag.StringVar(&opt.GoogleCX, "google-cx", os.Getenv("GOOGLE_CSE_ID"), "Google Programmable Search Engine ID (env GOOGLE_CSE_ID)")
+	flag.StringVar(&opt.YandexKey, "yandex-key", os.Getenv("YANDEX_SEARCH_API_KEY"), "Yandex Search API v2 key (env YANDEX_SEARCH_API_KEY)")
+	flag.StringVar(&opt.YandexFolder, "yandex-folder", os.Getenv("YANDEX_FOLDER_ID"), "Yandex Cloud folder ID (env YANDEX_FOLDER_ID)")
 
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()

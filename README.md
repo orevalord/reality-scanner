@@ -78,8 +78,17 @@ The program uses these modules:
 # Detect the external IPv4 address and scan its /24
 ./reality-scanner
 
-# Scan one subnet
+# Scan one /24 subnet (254 hosts)
 ./reality-scanner --target 89.110.94.0/24 --thread 16
+
+# Scan a larger CIDR: /16 has 65,534 hosts, /8 has 16,777,214 hosts
+./reality-scanner --target 89.110.0.0/16 --thread 64
+
+# Scan an arbitrary IPv4 range (inclusive)
+./reality-scanner --target 89.110.94.10-89.110.94.200 --thread 32
+
+# Scan several addresses, CIDRs, and ranges in one run
+./reality-scanner --target 89.110.94.0/24,89.110.95.10-89.110.95.50 --thread 32
 
 # Scan adjacent /24 subnets around the detected address
 ./reality-scanner --expand 1 --thread 32 --top 50
@@ -97,8 +106,8 @@ On Windows, run `.\reality-scanner.exe` with the same flags.
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `--target` | string | `""` | IPv4 address or CIDR. Empty means auto-detect. |
-| `--expand` | int | `0` | Number of adjacent `/24` subnets to scan in both directions. |
+| `--target` | string | `""` | IPv4 address, CIDR, inclusive range `A-B`, or comma-separated list of them. Empty means auto-detect. |
+| `--expand` | int | `0` | With auto-detect, number of adjacent `/24` subnets to scan in both directions. |
 | `--thread` | int | `16` | Number of concurrent workers. Range: `1` to `512`. |
 | `--timeout` | int | `3000` | Network timeout in milliseconds. |
 | `--top` | int | `50` | Rows in the terminal table. `0` shows all rows. |
@@ -107,10 +116,38 @@ On Windows, run `.\reality-scanner.exe` with the same flags.
 | `--csv` | string | `""` | Write full results to a CSV file. |
 | `--json` | string | `""` | Write full results to a JSON file. |
 | `--no-index` | bool | `false` | Disable Google and Yandex index checks. No index bonus is applied. |
+| `--google-key` | string | `$GOOGLE_API_KEY` | Google Custom Search API key. |
+| `--google-cx` | string | `$GOOGLE_CSE_ID` | Google Programmable Search Engine ID (`cx`). |
+| `--yandex-key` | string | `$YANDEX_SEARCH_API_KEY` | Yandex Cloud Search API v2 key. |
+| `--yandex-folder` | string | `$YANDEX_FOLDER_ID` | Yandex Cloud folder ID. |
+
+### Scanning larger ranges
+
+`--target` accepts any IPv4 prefix, not only `/24`. The scanner streams addresses from the ranges, so a large subnet does not allocate memory per address:
+
+| Target | Addresses scanned |
+|---|---:|
+| `89.110.94.0/24` | 254 |
+| `89.110.0.0/16` | 65,534 |
+| `89.0.0.0/8` | 16,777,214 |
+| `0.0.0.0/0` | 4,294,967,294 |
+
+Overlapping or duplicate ranges are merged automatically. Large scans take time proportional to the number of addresses; raise `--thread` (up to `512`) or lower `--timeout` for faster sweeps. Only IPv4 is supported.
+
+### Index check setup
+
+Direct requests to the public Google and Yandex search pages are frequently blocked by bot protection: Google returns a JavaScript challenge or `429 /sorry`, and Yandex redirects to a captcha. The scanner reports these cases as `UNKNOWN` (shown as `?` in the `INDEX` column), never as `NOT_INDEXED`. Without API credentials the scanner tries the public HTML pages as a fallback and prints a warning that it is doing so.
+
+For reliable index checks, configure official APIs:
+
+- **Google Custom Search JSON API** — create an API key and a Programmable Search Engine configured to search the entire web. Set `GOOGLE_API_KEY` and `GOOGLE_CSE_ID` (or pass `--google-key` and `--google-cx`). The free quota is limited (100 queries per day by default).
+- **Yandex Search API v2 (Yandex Cloud)** — create a service account with the `search-api.webSearch.user` role, an API key, and note the folder ID. Set `YANDEX_SEARCH_API_KEY` and `YANDEX_FOLDER_ID` (or pass `--yandex-key` and `--yandex-folder`). The scanner respects the synchronous limit of 1 request per second.
+
+Environment variables are preferable to command-line flags because flags may be visible in the process list. When only one engine is configured, the other still uses the HTML fallback. Use `--no-index` to skip index checks entirely.
 
 ## How it works
 
-1. **Target list.** The program expands an IPv4 address or CIDR. If `--target` is empty, it detects the external IPv4 address through `https://api.ipify.org` with `https://ifconfig.me/ip` as a fallback, then builds the base `/24` and optionally adds adjacent `/24` subnets.
+1. **Target list.** The program parses `--target` as a list of IPv4 addresses, CIDRs, and inclusive `A-B` ranges, then merges overlapping and adjacent ranges. If `--target` is empty, it detects the external IPv4 address through `https://api.ipify.org` with `https://ifconfig.me/ip` as a fallback, then builds the base `/24` and optionally adds adjacent `/24` subnets.
 2. **TLS discovery.** Each worker performs a TLS 1.3 handshake with X25519 and ALPN `["h2", "http/1.1"]`, and requires ALPN `h2`. It extracts the leaf certificate SANs and Common Name. Wildcard names are used only when no concrete name exists.
 3. **DNS anti-REALITY filter.** The program resolves the A and AAAA records of every extracted domain:
    - `EXACT` — the scanned IP is in the A records; the candidate continues.
@@ -123,12 +160,12 @@ On Windows, run `.\reality-scanner.exe` with the same flags.
    - `R` — `robots.txt` returns `200` with a non-empty `text/plain` body;
    - `C` — a CMS, analytics, or SEO marker is present;
    - `K` — `Set-Cookie` or `X-Powered-By` is present.
-6. **Index check.** For candidates with a valid certificate, the program checks whether the domain is indexed in Google (`https://www.google.com/search?q=site:<domain>&gbv=1`) and Yandex (`https://yandex.ru/search/?text=site:<domain>`). Each engine gets one of three states:
+6. **Index check.** For candidates with a valid certificate, the program checks whether the domain is indexed in Google and Yandex. When API credentials are configured it uses the Google Custom Search JSON API and Yandex Search API v2 (`site:<domain>` query). Otherwise it falls back to the public search pages (`https://www.google.com/search?q=site:<domain>&gbv=1` and `https://yandex.ru/search/?text=site:<domain>`). Each engine gets one of three states:
    - `INDEXED` — the search results contain a link to the domain or its subdomain;
-   - `NOT_INDEXED` — the search page explicitly reports no results;
-   - `UNKNOWN` — captcha, consent/redirect, HTTP error, timeout, or unrecognized markup.
+   - `NOT_INDEXED` — the search API or page explicitly reports no results;
+   - `UNKNOWN` — captcha, JS challenge, consent/redirect, HTTP error, timeout, or unrecognized response.
 
-   `UNKNOWN` is never treated as indexed. Index lookups are cached per domain and limited to four concurrent search requests. Pass `--no-index` to skip these external requests.
+   `UNKNOWN` is never treated as indexed. Index lookups are cached per domain and limited to four concurrent requests; Yandex API requests are spaced at least one second apart. Pass `--no-index` to skip these external requests.
 7. **Deduplication.** Without `--all`, variants are grouped by `(IP, root domain)` where the root domain is the domain without a leading `www.`. The program keeps the highest score, then the lowest RTT, then the non-`www` name. With `--all`, all variants are kept.
 
 ## Categories
@@ -196,4 +233,4 @@ ip,domain,score,category,dns_match,hrr_detected,has_ipv6,http_status,rtt_ms,body
 - `FOREIGN_REALITY` is the anti-REALITY signal: a host presents a certificate for a domain that does not point to that host or to its `/24`.
 - `SUBNET_PROXY` is a host that presents a certificate for a domain hosted on a neighbor IP in the same `/24`.
 - The Chrome fingerprint is provided by uTLS `HelloChrome_Auto` (Chrome 120 in uTLS v1.6.7).
-- Index checks use the public `site:` search of Google and Yandex without API keys. Search engines may throttle automated requests or show a captcha; such responses are recorded as `UNKNOWN` and give no index bonus. Use `--no-index` to skip these requests entirely.
+- Google and Yandex block automated requests to their public search pages with a JS challenge or captcha, so the HTML fallback usually returns `UNKNOWN`. Configure `GOOGLE_API_KEY`/`GOOGLE_CSE_ID` and `YANDEX_SEARCH_API_KEY`/`YANDEX_FOLDER_ID` for reliable index checks. Use `--no-index` to skip these requests entirely. Standard `HTTP_PROXY`/`HTTPS_PROXY` environment variables are honored by the HTTP client.

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,10 +31,12 @@ func (r ipRange) count() uint64 {
 }
 
 // buildPlan turns --target (or the detected external address) into a set of
-// inclusive IPv4 ranges. The ranges are streamed later, so a large CIDR does
-// not allocate one slice entry per address.
+// inclusive IPv4 ranges. --target accepts a single address, a CIDR, an
+// inclusive range A-B, or a comma-separated list of them. The ranges are
+// streamed later, so a large CIDR does not allocate one slice entry per
+// address.
 func buildPlan(ctx context.Context, opt Options) ([]ipRange, uint64, error) {
-	if opt.Target == "" {
+	if strings.TrimSpace(opt.Target) == "" {
 		external, err := detectExternalIP(ctx, opt.Timeout)
 		if err != nil {
 			return nil, 0, err
@@ -52,29 +55,101 @@ func buildPlan(ctx context.Context, opt Options) ([]ipRange, uint64, error) {
 			network := net.IPv4(base[0], base[1], byte(third), 0).To4()
 			ranges = append(ranges, cidrRange(network, 24))
 		}
+		ranges = mergeRanges(ranges)
 		return ranges, rangesTotal(ranges), nil
 	}
 
-	if strings.Contains(opt.Target, "/") {
-		_, ipnet, err := net.ParseCIDR(opt.Target)
+	ranges, err := parseTargets(opt.Target)
+	if err != nil {
+		return nil, 0, err
+	}
+	ranges = mergeRanges(ranges)
+	return ranges, rangesTotal(ranges), nil
+}
+
+// parseTargets parses a comma/space-separated list of IPv4 addresses, CIDRs
+// and inclusive A-B ranges.
+func parseTargets(spec string) ([]ipRange, error) {
+	tokens := strings.FieldsFunc(spec, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	})
+	if len(tokens) == 0 {
+		return nil, errors.New("empty target list")
+	}
+	ranges := make([]ipRange, 0, len(tokens))
+	for _, token := range tokens {
+		r, err := parseTarget(token)
 		if err != nil {
-			return nil, 0, fmt.Errorf("invalid CIDR %q: %w", opt.Target, err)
+			return nil, err
+		}
+		ranges = append(ranges, r)
+	}
+	return ranges, nil
+}
+
+func parseTarget(token string) (ipRange, error) {
+	token = strings.TrimSpace(token)
+	if strings.Contains(token, "/") {
+		_, ipnet, err := net.ParseCIDR(token)
+		if err != nil {
+			return ipRange{}, fmt.Errorf("invalid CIDR %q: %w", token, err)
 		}
 		prefix, bits := ipnet.Mask.Size()
 		if ipnet.IP.To4() == nil || bits != 32 {
-			return nil, 0, fmt.Errorf("%q is not an IPv4 CIDR", opt.Target)
+			return ipRange{}, fmt.Errorf("%q is not an IPv4 CIDR", token)
 		}
-		r := cidrRange(ipnet.IP, prefix)
-		return []ipRange{r}, r.count(), nil
+		return cidrRange(ipnet.IP, prefix), nil
 	}
-
-	ip := net.ParseIP(strings.TrimSpace(opt.Target))
+	if i := strings.Index(token, "-"); i >= 0 {
+		startIP := net.ParseIP(strings.TrimSpace(token[:i]))
+		endIP := net.ParseIP(strings.TrimSpace(token[i+1:]))
+		if startIP == nil || startIP.To4() == nil || endIP == nil || endIP.To4() == nil {
+			return ipRange{}, fmt.Errorf("invalid IPv4 range %q", token)
+		}
+		start := ipToUint32(startIP)
+		end := ipToUint32(endIP)
+		if end < start {
+			return ipRange{}, fmt.Errorf("range end is before start in %q", token)
+		}
+		return ipRange{start: start, end: end}, nil
+	}
+	ip := net.ParseIP(token)
 	if ip == nil || ip.To4() == nil {
-		return nil, 0, fmt.Errorf("%q is not an IPv4 address or CIDR", opt.Target)
+		return ipRange{}, fmt.Errorf("%q is not an IPv4 address, CIDR, or range", token)
 	}
 	n := ipToUint32(ip)
-	r := ipRange{start: n, end: n}
-	return []ipRange{r}, 1, nil
+	return ipRange{start: n, end: n}, nil
+}
+
+// mergeRanges sorts ranges and joins overlapping or directly adjacent ones so
+// the same address is never scanned twice.
+func mergeRanges(ranges []ipRange) []ipRange {
+	if len(ranges) < 2 {
+		return ranges
+	}
+	sorted := make([]ipRange, len(ranges))
+	copy(sorted, ranges)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].start != sorted[j].start {
+			return sorted[i].start < sorted[j].start
+		}
+		return sorted[i].end < sorted[j].end
+	})
+
+	out := make([]ipRange, 0, len(sorted))
+	cur := sorted[0]
+	for _, next := range sorted[1:] {
+		if next.start <= cur.end || (cur.end != ^uint32(0) && next.start == cur.end+1) {
+			if next.end > cur.end {
+				cur.end = next.end
+			}
+			continue
+		}
+		out = append(out, cur)
+		cur = next
+	}
+	out = append(out, cur)
+	return out
 }
 
 func cidrRange(network net.IP, prefix int) ipRange {
@@ -160,7 +235,22 @@ func detectExternalIP(ctx context.Context, timeout time.Duration) (net.IP, error
 func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64, ui *UI) []Result {
 	var checker *indexChecker
 	if !opt.NoIndex {
-		checker = newIndexChecker(opt.Timeout)
+		checker = newIndexChecker(opt.Timeout, indexConfig{
+			GoogleKey:    opt.GoogleKey,
+			GoogleCX:     opt.GoogleCX,
+			YandexKey:    opt.YandexKey,
+			YandexFolder: opt.YandexFolder,
+		})
+		gFallback := !checker.googleAPIEnabled()
+		yFallback := !checker.yandexAPIEnabled()
+		switch {
+		case gFallback && yFallback:
+			ui.Warn("Index check: Google/Yandex API keys are not set; using HTML fallback, which search engines may block (UNKNOWN).")
+		case gFallback:
+			ui.Warn("Index check: Google API keys are not set; using HTML fallback for Google.")
+		case yFallback:
+			ui.Warn("Index check: Yandex API keys are not set; using HTML fallback for Yandex.")
+		}
 	}
 
 	jobs := make(chan net.IP)

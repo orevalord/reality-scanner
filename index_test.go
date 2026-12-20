@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -215,6 +216,208 @@ func TestHasResultLink(t *testing.T) {
 	}
 }
 
+func TestParseGoogleAPIResponse(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{
+			name:   "indexed by items",
+			status: 200,
+			body:   `{"searchInformation":{"totalResults":"42"},"items":[{"link":"https://example.com/"}]}`,
+			want:   IndexYes,
+		},
+		{
+			name:   "indexed by total results",
+			status: 200,
+			body:   `{"searchInformation":{"totalResults":"3"}}`,
+			want:   IndexYes,
+		},
+		{
+			name:   "not indexed",
+			status: 200,
+			body:   `{"searchInformation":{"totalResults":"0"}}`,
+			want:   IndexNo,
+		},
+		{
+			name:   "api error",
+			status: 403,
+			body:   `{"error":{"code":403,"message":"quota exceeded"}}`,
+			want:   IndexUnknown,
+		},
+		{
+			name:   "error object with 200",
+			status: 200,
+			body:   `{"error":{"code":400,"message":"invalid request"}}`,
+			want:   IndexUnknown,
+		},
+		{
+			name:   "invalid json",
+			status: 200,
+			body:   `not json`,
+			want:   IndexUnknown,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := parseGoogleAPIResponse(test.status, []byte(test.body)); got != test.want {
+				t.Fatalf("parseGoogleAPIResponse() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func yandexAPIJSON(t *testing.T, rawXML string) []byte {
+	t.Helper()
+	data, err := json.Marshal(map[string][]byte{"rawData": []byte(rawXML)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestParseYandexAPIResponse(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   []byte
+		want   string
+	}{
+		{
+			name:   "indexed found",
+			status: 200,
+			body:   yandexAPIJSON(t, `<yandexsearch version="1.0"><response><found priority="all">123</found><results><grouping><group>...</group></grouping></results></response></yandexsearch>`),
+			want:   IndexYes,
+		},
+		{
+			name:   "indexed group only",
+			status: 200,
+			body:   yandexAPIJSON(t, `<yandexsearch version="1.0"><response><results><grouping><group>...</group></grouping></results></response></yandexsearch>`),
+			want:   IndexYes,
+		},
+		{
+			name:   "not indexed zero found",
+			status: 200,
+			body:   yandexAPIJSON(t, `<yandexsearch version="1.0"><response><found priority="all">0</found></response></yandexsearch>`),
+			want:   IndexNo,
+		},
+		{
+			name:   "not indexed error code",
+			status: 200,
+			body:   yandexAPIJSON(t, `<yandexsearch version="1.0"><response><error code="15">Nothing found</error></response></yandexsearch>`),
+			want:   IndexNo,
+		},
+		{
+			name:   "other error",
+			status: 200,
+			body:   yandexAPIJSON(t, `<yandexsearch version="1.0"><response><error code="4002">forbidden</error></response></yandexsearch>`),
+			want:   IndexUnknown,
+		},
+		{
+			name:   "http error",
+			status: 401,
+			body:   []byte(`{"code":16,"message":"bad key"}`),
+			want:   IndexUnknown,
+		},
+		{
+			name:   "invalid json",
+			status: 200,
+			body:   []byte(`not json`),
+			want:   IndexUnknown,
+		},
+		{
+			name:   "invalid xml in raw data",
+			status: 200,
+			body:   yandexAPIJSON(t, `<not-xml`),
+			want:   IndexUnknown,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := parseYandexAPIResponse(test.status, test.body); got != test.want {
+				t.Fatalf("parseYandexAPIResponse() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestIndexCheckerUsesOfficialAPIs(t *testing.T) {
+	var googleCalls, yandexCalls atomic.Int32
+	checker := newIndexChecker(time.Second, indexConfig{
+		GoogleKey:    "g-key",
+		GoogleCX:     "g-cx",
+		YandexKey:    "y-key",
+		YandexFolder: "y-folder",
+	})
+	checker.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Host {
+		case "www.googleapis.com":
+			googleCalls.Add(1)
+			if got := req.URL.Query().Get("key"); got != "g-key" {
+				t.Errorf("google key = %q", got)
+			}
+			if got := req.URL.Query().Get("cx"); got != "g-cx" {
+				t.Errorf("google cx = %q", got)
+			}
+			if got := req.URL.Query().Get("q"); got != "site:example.com" {
+				t.Errorf("google q = %q", got)
+			}
+			body = `{"searchInformation":{"totalResults":"5"},"items":[{"link":"https://example.com/"}]}`
+		case "searchapi.api.cloud.yandex.net":
+			yandexCalls.Add(1)
+			if got := req.Header.Get("Authorization"); got != "Api-Key y-key" {
+				t.Errorf("yandex authorization = %q", got)
+			}
+			var payload struct {
+				Query struct {
+					SearchType string `json:"searchType"`
+					QueryText  string `json:"queryText"`
+				} `json:"query"`
+				FolderID       string `json:"folderId"`
+				ResponseFormat string `json:"responseFormat"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+				t.Errorf("decode yandex request: %v", err)
+			}
+			if payload.Query.QueryText != "site:example.com" || payload.FolderID != "y-folder" {
+				t.Errorf("yandex request = %+v", payload)
+			}
+			if payload.Query.SearchType != "SEARCH_TYPE_RU" || payload.ResponseFormat != "FORMAT_XML" {
+				t.Errorf("yandex request enum fields = %+v", payload)
+			}
+			xml := `<yandexsearch version="1.0"><response><found priority="all">0</found></response></yandexsearch>`
+			body = string(yandexAPIJSON(t, xml))
+		default:
+			t.Errorf("unexpected index host %q", req.URL.Host)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	})
+
+	// The first Yandex API request waits for the 1 rps limiter only when a
+	// previous request was made, so this check returns immediately.
+	start := time.Now()
+	got := checker.Check(context.Background(), "example.com")
+	if got.Google != IndexYes || got.Yandex != IndexNo {
+		t.Fatalf("Check() = %+v, want Google=%s Yandex=%s", got, IndexYes, IndexNo)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("first API check took %v, expected no wait", elapsed)
+	}
+	if googleCalls.Load() != 1 || yandexCalls.Load() != 1 {
+		t.Fatalf("API calls = google:%d yandex:%d, want 1 and 1",
+			googleCalls.Load(), yandexCalls.Load())
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -223,7 +426,7 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestIndexCheckerCheckAndCache(t *testing.T) {
 	var googleCalls, yandexCalls atomic.Int32
-	checker := newIndexChecker(time.Second)
+	checker := newIndexChecker(time.Second, indexConfig{})
 	checker.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		var body string
 		switch req.URL.Host {
