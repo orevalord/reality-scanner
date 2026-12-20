@@ -55,7 +55,7 @@ func printTable(results []Result, opt Options, ui *UI) {
 	}
 
 	headers := []string{
-		"#", "IP", "SNI (Domain)", "SCORE", "CATEGORY",
+		"#", "IP", "SNI (Domain)", "SCORE", "CATEGORY", "INDEX",
 		"HTTP", "RTT", "SIZE", "IPV6", "SIGNALS", "ISSUER",
 	}
 	widths := tableWidths(rows, headers)
@@ -83,18 +83,20 @@ func printTable(results []Result, opt Options, ui *UI) {
 			issuer = "-"
 		}
 
+		index := indexLabel(r)
 		cells := []string{
 			ui.colorize(padRight(strconv.Itoa(i+1), widths[0]), ansiDim),
 			padRight(r.IP, widths[1]),
 			ui.colorize(padRight(truncate(r.Domain, widths[2], ui.ellipsis()), widths[2]), ansiBold),
 			ui.colorize(padRight(strconv.Itoa(r.Score), widths[3]), scoreColor(r.Score)),
 			ui.colorize(padRight(r.Category, widths[4]), categoryColor(r.Category)),
-			ui.colorize(padRight(strconv.Itoa(r.HTTPStatus), widths[5]), httpColor(r.HTTPStatus)),
-			padRight(strconv.FormatInt(r.RTTMs, 10)+"ms", widths[6]),
-			padRight(formatSize(r.BodyBytes), widths[7]),
-			ui.colorize(padRight(ipv6, widths[8]), ipv6Color(r.HasIPv6)),
-			ui.colorize(padRight(signals, widths[9]), signalColor(r.Signals)),
-			padRight(truncate(issuer, widths[10], ui.ellipsis()), widths[10]),
+			ui.colorize(padRight(index, widths[5]), indexColor(index)),
+			ui.colorize(padRight(strconv.Itoa(r.HTTPStatus), widths[6]), httpColor(r.HTTPStatus)),
+			padRight(strconv.FormatInt(r.RTTMs, 10)+"ms", widths[7]),
+			padRight(formatSize(r.BodyBytes), widths[8]),
+			ui.colorize(padRight(ipv6, widths[9]), ipv6Color(r.HasIPv6)),
+			ui.colorize(padRight(signals, widths[10]), signalColor(r.Signals)),
+			padRight(truncate(issuer, widths[11], ui.ellipsis()), widths[11]),
 		}
 		fmt.Fprintln(ui.out, strings.Join(cells, "  "))
 	}
@@ -111,12 +113,13 @@ func tableWidths(rows []Result, headers []string) []int {
 	widths[2] = max(widths[2], 12)
 	widths[3] = max(widths[3], 5)
 	widths[4] = max(widths[4], 15)
-	widths[5] = max(widths[5], 4)
-	widths[6] = max(widths[6], 6)
-	widths[7] = max(widths[7], 5)
-	widths[8] = max(widths[8], 4)
-	widths[9] = max(widths[9], 7)
-	widths[10] = max(widths[10], 6)
+	widths[5] = max(widths[5], 5)
+	widths[6] = max(widths[6], 4)
+	widths[7] = max(widths[7], 6)
+	widths[8] = max(widths[8], 5)
+	widths[9] = max(widths[9], 4)
+	widths[10] = max(widths[10], 7)
+	widths[11] = max(widths[11], 6)
 
 	for _, r := range rows {
 		widths[0] = max(widths[0], len(strconv.Itoa(len(rows))))
@@ -124,16 +127,17 @@ func tableWidths(rows []Result, headers []string) []int {
 		widths[2] = max(widths[2], min(utf8.RuneCountInString(r.Domain), 22))
 		widths[3] = max(widths[3], len(strconv.Itoa(r.Score)))
 		widths[4] = max(widths[4], len(r.Category))
-		widths[5] = max(widths[5], len(strconv.Itoa(r.HTTPStatus)))
-		widths[6] = max(widths[6], len(strconv.FormatInt(r.RTTMs, 10)+"ms"))
-		widths[7] = max(widths[7], len(formatSize(r.BodyBytes)))
-		widths[8] = max(widths[8], len("NO"))
-		widths[9] = max(widths[9], len(r.Signals))
-		widths[10] = max(widths[10], min(utf8.RuneCountInString(r.Issuer), 24))
+		widths[5] = max(widths[5], len(indexLabel(r)))
+		widths[6] = max(widths[6], len(strconv.Itoa(r.HTTPStatus)))
+		widths[7] = max(widths[7], len(strconv.FormatInt(r.RTTMs, 10)+"ms"))
+		widths[8] = max(widths[8], len(formatSize(r.BodyBytes)))
+		widths[9] = max(widths[9], len("NO"))
+		widths[10] = max(widths[10], len(r.Signals))
+		widths[11] = max(widths[11], min(utf8.RuneCountInString(r.Issuer), 24))
 	}
 
 	widths[2] = min(widths[2], 22)
-	widths[10] = min(widths[10], 24)
+	widths[11] = min(widths[11], 24)
 	return widths
 }
 
@@ -211,6 +215,35 @@ func signalColor(signals string) string {
 	return ansiGreen
 }
 
+// indexLabel compresses Google/Yandex index states into one short table cell.
+func indexLabel(r Result) string {
+	google := r.GoogleIndex == IndexYes
+	yandex := r.YandexIndex == IndexYes
+	switch {
+	case google && yandex:
+		return "GY"
+	case google:
+		return "G"
+	case yandex:
+		return "Y"
+	case r.GoogleIndex == IndexNo && r.YandexIndex == IndexNo:
+		return "-"
+	default:
+		return "?"
+	}
+}
+
+func indexColor(label string) string {
+	switch label {
+	case "GY", "G", "Y":
+		return ansiGreen + ansiBold
+	case "?":
+		return ansiYellow
+	default:
+		return ansiDim
+	}
+}
+
 func formatSize(n int) string {
 	if n <= 0 {
 		return "0KB"
@@ -249,8 +282,9 @@ func writeCSV(path string, results []Result) error {
 	w := csv.NewWriter(file)
 	if err := w.Write([]string{
 		"ip", "domain", "score", "category", "dns_match", "hrr_detected",
-		"has_ipv6", "http_status", "rtt_ms", "body_bytes", "signals",
-		"title", "issuer", "redirect_location",
+		"has_ipv6", "http_status", "rtt_ms", "body_bytes",
+		"google_index", "yandex_index", "signals", "title", "issuer",
+		"redirect_location",
 	}); err != nil {
 		return err
 	}
@@ -267,6 +301,8 @@ func writeCSV(path string, results []Result) error {
 			strconv.Itoa(r.HTTPStatus),
 			strconv.FormatInt(r.RTTMs, 10),
 			strconv.Itoa(r.BodyBytes),
+			r.GoogleIndex,
+			r.YandexIndex,
 			r.Signals,
 			r.Title,
 			r.Issuer,

@@ -158,6 +158,11 @@ func detectExternalIP(ctx context.Context, timeout time.Duration) (net.IP, error
 // runScan starts the worker pool and streams addresses into it. It returns the
 // candidates collected so far if the context is canceled by SIGINT.
 func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64, ui *UI) []Result {
+	var checker *indexChecker
+	if !opt.NoIndex {
+		checker = newIndexChecker(opt.Timeout)
+	}
+
 	jobs := make(chan net.IP)
 	var mu sync.Mutex
 	results := make([]Result, 0)
@@ -173,7 +178,7 @@ func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64, u
 				if ctx.Err() != nil {
 					return
 				}
-				candidates := scanIP(ctx, ip, opt)
+				candidates := scanIP(ctx, ip, opt, checker)
 				if len(candidates) != 0 {
 					mu.Lock()
 					results = append(results, candidates...)
@@ -252,7 +257,7 @@ func produceIPs(ctx context.Context, ranges []ipRange, jobs chan<- net.IP) {
 
 // scanIP runs the six-stage pipeline for one address. It can return several
 // candidates because one certificate can contain several names.
-func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
+func scanIP(ctx context.Context, ip net.IP, opt Options, checker *indexChecker) []Result {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -279,9 +284,11 @@ func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
 		}
 
 		r := Result{
-			IP:     ip.String(),
-			Domain: domain,
-			Issuer: baseIssuer,
+			IP:          ip.String(),
+			Domain:      domain,
+			Issuer:      baseIssuer,
+			GoogleIndex: IndexUnknown,
+			YandexIndex: IndexUnknown,
 		}
 
 		// Stage 3: DNS anti-REALITY, subnet-proxy, and IPv6 checks.
@@ -360,6 +367,17 @@ func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
 		r.Signals = buildSignals(r.SignalL, r.SignalR, r.SignalC, r.SignalK)
 		r.Stub = info.Stub
 		r.StaticRefs = info.StaticRefs
+
+		// Stage 6: Google and Yandex index status.
+		if checker != nil {
+			lookup := checker.Check(ctx, domain)
+			if ctx.Err() != nil {
+				break
+			}
+			r.GoogleIndex = lookup.Google
+			r.YandexIndex = lookup.Yandex
+		}
+
 		r.Category = classify(r)
 		r.Score = computeScore(r)
 		out = append(out, r)

@@ -378,33 +378,36 @@ func computeScore(r Result) int {
 	}
 
 	score := 0
+	if isIndexed(r) {
+		score += 40
+	}
 	if r.RealityCompat {
-		score += 20
+		score += 15
 	}
 	if r.DNSMatch == DNSExact {
-		score += 20
+		score += 15
 	}
 	if r.CertValid {
 		score += 10
 	}
 	if r.HTTPStatus == 200 {
-		score += 15
+		score += 5
 	}
 	if r.Category == CategoryLiveSite {
-		score += 15
+		score += 5
 	}
 	if r.SignalL {
-		score += 5
+		score += 2
 	}
 	if r.SignalR {
-		score += 5
+		score += 2
 	}
 	if r.SignalC || r.SignalK {
-		score += 5
+		score += 2
 	}
 	switch {
 	case r.RTTMs <= 50:
-		score += 5
+		score += 4
 	case r.RTTMs <= 150:
 		score += 2
 	}

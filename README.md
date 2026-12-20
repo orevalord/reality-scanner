@@ -2,7 +2,7 @@
 
 Find IPv4 hosts and domains that are compatible with **VLESS + XHTTP + REALITY** clients.
 
-`reality-scanner` is a single statically linked Go binary. It scans a `/24` subnet (or a target IP/CIDR), verifies TLS 1.3 + X25519 + ALPN `h2`, detects `HelloRetryRequest` incompatibilities, filters foreign REALITY proxies and subnet proxies, classifies the page, and ranks candidates by score.
+`reality-scanner` is a single statically linked Go binary. It scans a `/24` subnet (or a target IP/CIDR), verifies TLS 1.3 + X25519 + ALPN `h2`, detects `HelloRetryRequest` incompatibilities, filters foreign REALITY proxies and subnet proxies, classifies the page, checks Google and Yandex indexation, and ranks candidates by score.
 
 ## Build
 
@@ -106,6 +106,7 @@ On Windows, run `.\reality-scanner.exe` with the same flags.
 | `--all` | bool | `false` | Include `FOREIGN_REALITY`, `SUBNET_PROXY`, `HRR_UNSUPPORTED`, `SELF_SIGNED`, and `ERROR_PAGE` entries. Disables deduplication. |
 | `--csv` | string | `""` | Write full results to a CSV file. |
 | `--json` | string | `""` | Write full results to a JSON file. |
+| `--no-index` | bool | `false` | Disable Google and Yandex index checks. No index bonus is applied. |
 
 ## How it works
 
@@ -122,7 +123,13 @@ On Windows, run `.\reality-scanner.exe` with the same flags.
    - `R` — `robots.txt` returns `200` with a non-empty `text/plain` body;
    - `C` — a CMS, analytics, or SEO marker is present;
    - `K` — `Set-Cookie` or `X-Powered-By` is present.
-6. **Deduplication.** Without `--all`, variants are grouped by `(IP, root domain)` where the root domain is the domain without a leading `www.`. The program keeps the highest score, then the lowest RTT, then the non-`www` name. With `--all`, all variants are kept.
+6. **Index check.** For candidates with a valid certificate, the program checks whether the domain is indexed in Google (`https://www.google.com/search?q=site:<domain>&gbv=1`) and Yandex (`https://yandex.ru/search/?text=site:<domain>`). Each engine gets one of three states:
+   - `INDEXED` — the search results contain a link to the domain or its subdomain;
+   - `NOT_INDEXED` — the search page explicitly reports no results;
+   - `UNKNOWN` — captcha, consent/redirect, HTTP error, timeout, or unrecognized markup.
+
+   `UNKNOWN` is never treated as indexed. Index lookups are cached per domain and limited to four concurrent search requests. Pass `--no-index` to skip these external requests.
+7. **Deduplication.** Without `--all`, variants are grouped by `(IP, root domain)` where the root domain is the domain without a leading `www.`. The program keeps the highest score, then the lowest RTT, then the non-`www` name. With `--all`, all variants are kept.
 
 ## Categories
 
@@ -138,19 +145,20 @@ A `200` page that is not `STUB_PAGE` is `SUSPECT_STUB` when zero production sign
 
 ## Score
 
-The score starts at `0` and is clamped to `0..100`.
+The score starts at `0` and is clamped to `0..100`. Indexing in Google or Yandex has the largest single weight (`+40`): a non-indexed candidate can score at most `60` before penalties, while an indexed candidate can reach `100`. The `+40` bonus is awarded once when at least one engine reports `INDEXED`.
 
 | Criterion | Points |
 |---|---:|
-| TLS 1.3 + X25519 + ALPN `h2` + Chrome uTLS without HRR | `+20` |
-| DNS `EXACT` | `+20` |
+| Indexed in Google or Yandex (largest weight) | `+40` |
+| TLS 1.3 + X25519 + ALPN `h2` + Chrome uTLS without HRR | `+15` |
+| DNS `EXACT` | `+15` |
 | Valid certificate | `+10` |
-| HTTP `200` | `+15` |
-| `LIVE_SITE` | `+15` |
-| Signal `L` | `+5` |
-| Signal `R` | `+5` |
-| Signal `C` or `K` | `+5` |
-| RTT `<= 50` ms | `+5` |
+| HTTP `200` | `+5` |
+| `LIVE_SITE` | `+5` |
+| Signal `L` | `+2` |
+| Signal `R` | `+2` |
+| Signal `C` or `K` | `+2` |
+| RTT `<= 50` ms | `+4` |
 | `50 < RTT <= 150` ms | `+2` |
 | High-risk TLD (`.top`, `.site`, `.shop`, `.online`, `.space`, `.tools`, `.vip`, `.xyz`, `.click`, `.cfd`) | `-10` |
 | `SUSPECT_STUB` | `-20` |
@@ -166,18 +174,20 @@ The score starts at `0` and is clamped to `0..100`.
 Progress and status messages are written to `stderr`. The final table is written to `stdout`. The interface uses colors and a spinner when both streams are attached to a terminal.
 
 ```text
-#    IP               SNI (Domain)   SCORE  CATEGORY         HTTP  RTT     SIZE   IPV6  SIGNALS  ISSUER
-───  ───────────────  ─────────────  ─────  ───────────────  ────  ──────  ─────  ────  ───────  ─────────────
-1    89.110.94.167    arendacomp.ru  100    LIVE_SITE        200   19ms    19KB   NO    LRC      Let's Encrypt
+#    IP               SNI (Domain)   SCORE  CATEGORY   INDEX  HTTP  RTT     SIZE   IPV6  SIGNALS  ISSUER
+───  ───────────────  ─────────────  ─────  ─────────  ─────  ────  ──────  ─────  ────  ───────  ─────────────
+1    89.110.94.167    arendacomp.ru  100    LIVE_SITE  GY     200   19ms    19KB   NO    LRC      Let's Encrypt
 ```
 
-The table columns are `#`, `IP`, `SNI (Domain)`, `SCORE`, `CATEGORY`, `HTTP`, `RTT`, `SIZE`, `IPV6`, `SIGNALS`, and `ISSUER`.
+The table columns are `#`, `IP`, `SNI (Domain)`, `SCORE`, `CATEGORY`, `INDEX`, `HTTP`, `RTT`, `SIZE`, `IPV6`, `SIGNALS`, and `ISSUER`. The `INDEX` column shows `G` (Google only), `Y` (Yandex only), `GY` (both), `-` (not indexed in either engine), or `?` (unknown or checks disabled).
 
 The CSV and JSON files contain every candidate after deduplication (all variants when `--all` is set), including entries that the terminal filter hides. The fields are:
 
 ```text
-ip,domain,score,category,dns_match,hrr_detected,has_ipv6,http_status,rtt_ms,body_bytes,signals,title,issuer,redirect_location
+ip,domain,score,category,dns_match,hrr_detected,has_ipv6,http_status,rtt_ms,body_bytes,google_index,yandex_index,signals,title,issuer,redirect_location
 ```
+
+`google_index` and `yandex_index` contain `INDEXED`, `NOT_INDEXED`, or `UNKNOWN`.
 
 ## Notes
 
@@ -186,3 +196,4 @@ ip,domain,score,category,dns_match,hrr_detected,has_ipv6,http_status,rtt_ms,body
 - `FOREIGN_REALITY` is the anti-REALITY signal: a host presents a certificate for a domain that does not point to that host or to its `/24`.
 - `SUBNET_PROXY` is a host that presents a certificate for a domain hosted on a neighbor IP in the same `/24`.
 - The Chrome fingerprint is provided by uTLS `HelloChrome_Auto` (Chrome 120 in uTLS v1.6.7).
+- Index checks use the public `site:` search of Google and Yandex without API keys. Search engines may throttle automated requests or show a captcha; such responses are recorded as `UNKNOWN` and give no index bonus. Use `--no-index` to skip these requests entirely.

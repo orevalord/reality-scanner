@@ -24,6 +24,7 @@ type Options struct {
 	All      bool
 	CSVPath  string
 	JSONPath string
+	NoIndex  bool
 }
 
 func main() {
@@ -121,6 +122,7 @@ func parseOptions() (Options, error) {
 	flag.BoolVar(&opt.All, "all", false, "include FOREIGN_REALITY, SUBNET_PROXY, HRR_UNSUPPORTED, SELF_SIGNED, and ERROR_PAGE entries")
 	flag.StringVar(&opt.CSVPath, "csv", "", "write full results to a CSV file")
 	flag.StringVar(&opt.JSONPath, "json", "", "write full results to a JSON file")
+	flag.BoolVar(&opt.NoIndex, "no-index", false, "disable Google and Yandex index checks")
 
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()

@@ -13,6 +13,8 @@ type Result struct {
 	HTTPStatus       int    `json:"http_status"`
 	RTTMs            int64  `json:"rtt_ms"`
 	BodyBytes        int    `json:"body_bytes"`
+	GoogleIndex      string `json:"google_index"`
+	YandexIndex      string `json:"yandex_index"`
 	Signals          string `json:"signals"`
 	Title            string `json:"title"`
 	Issuer           string `json:"issuer"`
