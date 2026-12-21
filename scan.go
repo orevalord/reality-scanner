@@ -233,26 +233,6 @@ func detectExternalIP(ctx context.Context, timeout time.Duration) (net.IP, error
 // runScan starts the worker pool and streams addresses into it. It returns the
 // candidates collected so far if the context is canceled by SIGINT.
 func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64, ui *UI) []Result {
-	var checker *indexChecker
-	if !opt.NoIndex {
-		checker = newIndexChecker(opt.Timeout, indexConfig{
-			GoogleKey:    opt.GoogleKey,
-			GoogleCX:     opt.GoogleCX,
-			YandexKey:    opt.YandexKey,
-			YandexFolder: opt.YandexFolder,
-		})
-		gFallback := !checker.googleAPIEnabled()
-		yFallback := !checker.yandexAPIEnabled()
-		switch {
-		case gFallback && yFallback:
-			ui.Warn("Index check: Google/Yandex API keys are not set; using HTML fallback, which search engines may block (UNKNOWN).")
-		case gFallback:
-			ui.Warn("Index check: Google API keys are not set; using HTML fallback for Google.")
-		case yFallback:
-			ui.Warn("Index check: Yandex API keys are not set; using HTML fallback for Yandex.")
-		}
-	}
-
 	jobs := make(chan net.IP)
 	var mu sync.Mutex
 	results := make([]Result, 0)
@@ -268,7 +248,7 @@ func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64, u
 				if ctx.Err() != nil {
 					return
 				}
-				candidates := scanIP(ctx, ip, opt, checker)
+				candidates := scanIP(ctx, ip, opt)
 				if len(candidates) != 0 {
 					mu.Lock()
 					results = append(results, candidates...)
@@ -345,9 +325,9 @@ func produceIPs(ctx context.Context, ranges []ipRange, jobs chan<- net.IP) {
 	}
 }
 
-// scanIP runs the six-stage pipeline for one address. It can return several
+// scanIP runs the scanning pipeline for one address. It can return several
 // candidates because one certificate can contain several names.
-func scanIP(ctx context.Context, ip net.IP, opt Options, checker *indexChecker) []Result {
+func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -374,15 +354,16 @@ func scanIP(ctx context.Context, ip net.IP, opt Options, checker *indexChecker) 
 		}
 
 		r := Result{
-			IP:          ip.String(),
-			Domain:      domain,
-			Issuer:      baseIssuer,
-			GoogleIndex: IndexUnknown,
-			YandexIndex: IndexUnknown,
+			IP:     ip.String(),
+			Domain: domain,
+			Issuer: baseIssuer,
 		}
 
-		// Stage 3: DNS anti-REALITY, subnet-proxy, and IPv6 checks.
-		relation, hasIPv6 := dnsRecords(ctx, domain, ip, opt.Timeout)
+		// Stage 3: DNS anti-REALITY, subnet-proxy, and IPv6 checks. The domain
+		// is resolved through dig/nslookup. When the host is a REALITY server
+		// masking another website, the resolved IP of that website differs
+		// from the scanned IP.
+		relation, hasIPv6 := dnsRecords(ctx, domain, ip, opt.Timeout, opt.DNSTool)
 		if ctx.Err() != nil {
 			break
 		}
@@ -458,16 +439,6 @@ func scanIP(ctx context.Context, ip net.IP, opt Options, checker *indexChecker) 
 		r.Stub = info.Stub
 		r.StaticRefs = info.StaticRefs
 
-		// Stage 6: Google and Yandex index status.
-		if checker != nil {
-			lookup := checker.Check(ctx, domain)
-			if ctx.Err() != nil {
-				break
-			}
-			r.GoogleIndex = lookup.Google
-			r.YandexIndex = lookup.Yandex
-		}
-
 		r.Category = classify(r)
 		r.Score = computeScore(r)
 		out = append(out, r)
@@ -504,45 +475,6 @@ func tlsHandshake(ctx context.Context, ip net.IP, port int, serverName string, i
 
 	state = conn.ConnectionState()
 	return state, nil
-}
-
-// dnsRecords returns the A/AAAA relation and the IPv6 flag for one domain.
-func dnsRecords(ctx context.Context, domain string, ip net.IP, timeout time.Duration) (string, bool) {
-	target := ip.To4()
-	if target == nil {
-		return DNSMismatch, false
-	}
-
-	aCtx, aCancel := context.WithTimeout(ctx, timeout)
-	aRecords, _ := net.DefaultResolver.LookupIP(aCtx, "ip4", domain)
-	aCancel()
-
-	aaaaCtx, aaaaCancel := context.WithTimeout(ctx, timeout)
-	aaaaRecords, _ := net.DefaultResolver.LookupIP(aaaaCtx, "ip6", domain)
-	aaaaCancel()
-
-	hasIPv6 := len(aaaaRecords) > 0
-	if len(aRecords) == 0 {
-		return DNSMismatch, hasIPv6
-	}
-
-	subnet := false
-	for _, candidate := range aRecords {
-		ip4 := candidate.To4()
-		if ip4 == nil {
-			continue
-		}
-		if ip4.Equal(target) {
-			return DNSExact, hasIPv6
-		}
-		if ip4[0] == target[0] && ip4[1] == target[1] && ip4[2] == target[2] {
-			subnet = true
-		}
-	}
-	if subnet {
-		return DNSSubnet, hasIPv6
-	}
-	return DNSMismatch, hasIPv6
 }
 
 // extractDomains returns the names from the certificate SAN and CommonName.

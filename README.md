@@ -2,7 +2,7 @@
 
 Find IPv4 hosts and domains that are compatible with **VLESS + XHTTP + REALITY** clients.
 
-`reality-scanner` is a single statically linked Go binary. It scans a `/24` subnet (or a target IP/CIDR), verifies TLS 1.3 + X25519 + ALPN `h2`, detects `HelloRetryRequest` incompatibilities, filters foreign REALITY proxies and subnet proxies, classifies the page, checks Google and Yandex indexation, and ranks candidates by score.
+`reality-scanner` is a single statically linked Go binary. It scans a `/24` subnet (or any target IPv4 address/CIDR/range), verifies TLS 1.3 + X25519 + ALPN `h2`, detects `HelloRetryRequest` incompatibilities, resolves certificate domains through `dig` or `nslookup` to filter REALITY-masked domains and subnet proxies, classifies the page, and ranks candidates by score.
 
 ## Build
 
@@ -115,11 +115,7 @@ On Windows, run `.\reality-scanner.exe` with the same flags.
 | `--all` | bool | `false` | Include `FOREIGN_REALITY`, `SUBNET_PROXY`, `HRR_UNSUPPORTED`, `SELF_SIGNED`, and `ERROR_PAGE` entries. Disables deduplication. |
 | `--csv` | string | `""` | Write full results to a CSV file. |
 | `--json` | string | `""` | Write full results to a JSON file. |
-| `--no-index` | bool | `false` | Disable Google and Yandex index checks. No index bonus is applied. |
-| `--google-key` | string | `$GOOGLE_API_KEY` | Google Custom Search API key. |
-| `--google-cx` | string | `$GOOGLE_CSE_ID` | Google Programmable Search Engine ID (`cx`). |
-| `--yandex-key` | string | `$YANDEX_SEARCH_API_KEY` | Yandex Cloud Search API v2 key. |
-| `--yandex-folder` | string | `$YANDEX_FOLDER_ID` | Yandex Cloud folder ID. |
+| `--dns-tool` | string | `auto` | DNS resolver: `auto` (try `dig`, then `nslookup`, then the Go resolver), `dig`, `nslookup`, or `go`. |
 
 ### Scanning larger ranges
 
@@ -134,25 +130,30 @@ On Windows, run `.\reality-scanner.exe` with the same flags.
 
 Overlapping or duplicate ranges are merged automatically. Large scans take time proportional to the number of addresses; raise `--thread` (up to `512`) or lower `--timeout` for faster sweeps. Only IPv4 is supported.
 
-### Index check setup
+### DNS resolution (`nslookup` / `dig`)
 
-Direct requests to the public Google and Yandex search pages are frequently blocked by bot protection: Google returns a JavaScript challenge or `429 /sorry`, and Yandex redirects to a captcha. The scanner reports these cases as `UNKNOWN` (shown as `?` in the `INDEX` column), never as `NOT_INDEXED`. Without API credentials the scanner tries the public HTML pages as a fallback and prints a warning that it is doing so.
+The domain from the presented TLS certificate is resolved with a system DNS tool:
 
-For reliable index checks, configure official APIs:
+- `auto` (default) uses `dig` when it is available, otherwise `nslookup`, and falls back to the Go resolver if neither tool is installed;
+- `--dns-tool dig` or `--dns-tool nslookup` forces a specific tool (falling back to Go if the binary is not found);
+- `--dns-tool go` uses the built-in Go resolver.
 
-- **Google Custom Search JSON API** — create an API key and a Programmable Search Engine configured to search the entire web. Set `GOOGLE_API_KEY` and `GOOGLE_CSE_ID` (or pass `--google-key` and `--google-cx`). The free quota is limited (100 queries per day by default).
-- **Yandex Search API v2 (Yandex Cloud)** — create a service account with the `search-api.webSearch.user` role, an API key, and note the folder ID. Set `YANDEX_SEARCH_API_KEY` and `YANDEX_FOLDER_ID` (or pass `--yandex-key` and `--yandex-folder`). The scanner respects the synchronous limit of 1 request per second.
+A REALITY server presents the certificate of a real website it masks as. When the domain of that certificate is resolved, its original website IP differs from the scanned IP. The scanner compares the resolved A records with the scanned address:
 
-Environment variables are preferable to command-line flags because flags may be visible in the process list. When only one engine is configured, the other still uses the HTML fallback. Use `--no-index` to skip index checks entirely.
+- the resolved IP matches the scanned IP — the domain belongs to the scanned host (`EXACT`);
+- another IP in the same `/24` — `SUBNET` / `SUBNET_PROXY`;
+- a different IP outside the scanned host — `MISMATCH` / `FOREIGN_REALITY` (the host is a REALITY proxy masking as the original website).
+
+On Windows, `nslookup` is built in. On Linux, install `dnsutils`/`bind9-dnsutils` for `dig` or `nslookup` if they are missing.
 
 ## How it works
 
 1. **Target list.** The program parses `--target` as a list of IPv4 addresses, CIDRs, and inclusive `A-B` ranges, then merges overlapping and adjacent ranges. If `--target` is empty, it detects the external IPv4 address through `https://api.ipify.org` with `https://ifconfig.me/ip` as a fallback, then builds the base `/24` and optionally adds adjacent `/24` subnets.
 2. **TLS discovery.** Each worker performs a TLS 1.3 handshake with X25519 and ALPN `["h2", "http/1.1"]`, and requires ALPN `h2`. It extracts the leaf certificate SANs and Common Name. Wildcard names are used only when no concrete name exists.
-3. **DNS anti-REALITY filter.** The program resolves the A and AAAA records of every extracted domain:
+3. **DNS anti-REALITY filter (`nslookup` / `dig`).** The program resolves the A and AAAA records of every extracted domain through `dig` or `nslookup` (with Go resolver fallback). If the scanned host is a REALITY proxy, the domain's original website IP will differ from the scanned IP:
    - `EXACT` — the scanned IP is in the A records; the candidate continues.
    - `SUBNET` — an A record is in the same `/24`, but not on the scanned IP; the candidate becomes `SUBNET_PROXY`.
-   - `MISMATCH` — no A record is in the `/24`; the candidate becomes `FOREIGN_REALITY`.
+   - `MISMATCH` — no A record matches the scanned IP; the candidate becomes `FOREIGN_REALITY`.
    - `has_ipv6` is set when at least one AAAA record exists.
 4. **uTLS Chrome handshake.** For `EXACT` candidates, the program opens a TCP connection to the scanned IP and performs a Chrome uTLS handshake with the domain as SNI. It records the raw server bytes and checks the RFC 8446 `HelloRetryRequest` random. A detected HRR produces `HRR_UNSUPPORTED`. Otherwise, the program verifies TLS 1.3, ALPN `h2`, and the certificate chain against the system roots. A failed chain produces `SELF_SIGNED`.
 5. **HTTP/2 and production signals.** Valid candidates receive `GET https://<domain>/` over `http2.Transport` dialing the scanned IP, with redirects disabled. The program reads the status, `Location`, `Set-Cookie`, `X-Powered-By`, and the first 64 KB of the body. It also requests `/robots.txt`. It collects:
@@ -160,13 +161,7 @@ Environment variables are preferable to command-line flags because flags may be 
    - `R` — `robots.txt` returns `200` with a non-empty `text/plain` body;
    - `C` — a CMS, analytics, or SEO marker is present;
    - `K` — `Set-Cookie` or `X-Powered-By` is present.
-6. **Index check.** For candidates with a valid certificate, the program checks whether the domain is indexed in Google and Yandex. When API credentials are configured it uses the Google Custom Search JSON API and Yandex Search API v2 (`site:<domain>` query). Otherwise it falls back to the public search pages (`https://www.google.com/search?q=site:<domain>&gbv=1` and `https://yandex.ru/search/?text=site:<domain>`). Each engine gets one of three states:
-   - `INDEXED` — the search results contain a link to the domain or its subdomain;
-   - `NOT_INDEXED` — the search API or page explicitly reports no results;
-   - `UNKNOWN` — captcha, JS challenge, consent/redirect, HTTP error, timeout, or unrecognized response.
-
-   `UNKNOWN` is never treated as indexed. Index lookups are cached per domain and limited to four concurrent requests; Yandex API requests are spaced at least one second apart. Pass `--no-index` to skip these external requests.
-7. **Deduplication.** Without `--all`, variants are grouped by `(IP, root domain)` where the root domain is the domain without a leading `www.`. The program keeps the highest score, then the lowest RTT, then the non-`www` name. With `--all`, all variants are kept.
+6. **Deduplication.** Without `--all`, variants are grouped by `(IP, root domain)` where the root domain is the domain without a leading `www.`. The program keeps the highest score, then the lowest RTT, then the non-`www` name. With `--all`, all variants are kept.
 
 ## Categories
 
@@ -182,20 +177,19 @@ A `200` page that is not `STUB_PAGE` is `SUSPECT_STUB` when zero production sign
 
 ## Score
 
-The score starts at `0` and is clamped to `0..100`. Indexing in Google or Yandex has the largest single weight (`+40`): a non-indexed candidate can score at most `60` before penalties, while an indexed candidate can reach `100`. The `+40` bonus is awarded once when at least one engine reports `INDEXED`.
+The score starts at `0` and is clamped to `0..100`.
 
 | Criterion | Points |
 |---|---:|
-| Indexed in Google or Yandex (largest weight) | `+40` |
-| TLS 1.3 + X25519 + ALPN `h2` + Chrome uTLS without HRR | `+15` |
-| DNS `EXACT` | `+15` |
+| TLS 1.3 + X25519 + ALPN `h2` + Chrome uTLS without HRR | `+20` |
+| DNS `EXACT` | `+20` |
 | Valid certificate | `+10` |
-| HTTP `200` | `+5` |
-| `LIVE_SITE` | `+5` |
-| Signal `L` | `+2` |
-| Signal `R` | `+2` |
-| Signal `C` or `K` | `+2` |
-| RTT `<= 50` ms | `+4` |
+| HTTP `200` | `+15` |
+| `LIVE_SITE` | `+15` |
+| Signal `L` | `+5` |
+| Signal `R` | `+5` |
+| Signal `C` or `K` | `+5` |
+| RTT `<= 50` ms | `+5` |
 | `50 < RTT <= 150` ms | `+2` |
 | High-risk TLD (`.top`, `.site`, `.shop`, `.online`, `.space`, `.tools`, `.vip`, `.xyz`, `.click`, `.cfd`) | `-10` |
 | `SUSPECT_STUB` | `-20` |
@@ -211,20 +205,18 @@ The score starts at `0` and is clamped to `0..100`. Indexing in Google or Yandex
 Progress and status messages are written to `stderr`. The final table is written to `stdout`. The interface uses colors and a spinner when both streams are attached to a terminal.
 
 ```text
-#    IP               SNI (Domain)   SCORE  CATEGORY   INDEX  HTTP  RTT     SIZE   IPV6  SIGNALS  ISSUER
-───  ───────────────  ─────────────  ─────  ─────────  ─────  ────  ──────  ─────  ────  ───────  ─────────────
-1    89.110.94.167    arendacomp.ru  100    LIVE_SITE  GY     200   19ms    19KB   NO    LRC      Let's Encrypt
+#    IP               SNI (Domain)   SCORE  CATEGORY         HTTP  RTT     SIZE   IPV6  SIGNALS  ISSUER
+───  ───────────────  ─────────────  ─────  ───────────────  ────  ──────  ─────  ────  ───────  ─────────────
+1    89.110.94.167    arendacomp.ru  100    LIVE_SITE        200   19ms    19KB   NO    LRC      Let's Encrypt
 ```
 
-The table columns are `#`, `IP`, `SNI (Domain)`, `SCORE`, `CATEGORY`, `INDEX`, `HTTP`, `RTT`, `SIZE`, `IPV6`, `SIGNALS`, and `ISSUER`. The `INDEX` column shows `G` (Google only), `Y` (Yandex only), `GY` (both), `-` (not indexed in either engine), or `?` (unknown or checks disabled).
+The table columns are `#`, `IP`, `SNI (Domain)`, `SCORE`, `CATEGORY`, `HTTP`, `RTT`, `SIZE`, `IPV6`, `SIGNALS`, and `ISSUER`.
 
 The CSV and JSON files contain every candidate after deduplication (all variants when `--all` is set), including entries that the terminal filter hides. The fields are:
 
 ```text
-ip,domain,score,category,dns_match,hrr_detected,has_ipv6,http_status,rtt_ms,body_bytes,google_index,yandex_index,signals,title,issuer,redirect_location
+ip,domain,score,category,dns_match,hrr_detected,has_ipv6,http_status,rtt_ms,body_bytes,signals,title,issuer,redirect_location
 ```
-
-`google_index` and `yandex_index` contain `INDEXED`, `NOT_INDEXED`, or `UNKNOWN`.
 
 ## Notes
 
@@ -233,4 +225,4 @@ ip,domain,score,category,dns_match,hrr_detected,has_ipv6,http_status,rtt_ms,body
 - `FOREIGN_REALITY` is the anti-REALITY signal: a host presents a certificate for a domain that does not point to that host or to its `/24`.
 - `SUBNET_PROXY` is a host that presents a certificate for a domain hosted on a neighbor IP in the same `/24`.
 - The Chrome fingerprint is provided by uTLS `HelloChrome_Auto` (Chrome 120 in uTLS v1.6.7).
-- Google and Yandex block automated requests to their public search pages with a JS challenge or captcha, so the HTML fallback usually returns `UNKNOWN`. Configure `GOOGLE_API_KEY`/`GOOGLE_CSE_ID` and `YANDEX_SEARCH_API_KEY`/`YANDEX_FOLDER_ID` for reliable index checks. Use `--no-index` to skip these requests entirely. Standard `HTTP_PROXY`/`HTTPS_PROXY` environment variables are honored by the HTTP client.
+- DNS checks use `dig` or `nslookup` when available (`--dns-tool auto` tries `dig` first, then `nslookup`); the built-in Go resolver is used only if neither tool is installed. If a resolved domain does not point to the scanned IP, the original website is hosted elsewhere — the host is a REALITY proxy (`FOREIGN_REALITY` or `SUBNET_PROXY`).

@@ -224,40 +224,13 @@ func TestComputeScore(t *testing.T) {
 		want int
 	}{
 		{
-			name: "live exact all signals indexed",
+			name: "live exact all signals",
 			r: func() Result {
 				r := base
 				r.Category = CategoryLiveSite
 				r.HTTPStatus = 200
 				r.RTTMs = 20
 				r.SignalL, r.SignalR, r.SignalC, r.SignalK = true, true, true, true
-				r.GoogleIndex = IndexYes
-				return r
-			}(),
-			want: 100,
-		},
-		{
-			name: "live exact all signals non-indexed",
-			r: func() Result {
-				r := base
-				r.Category = CategoryLiveSite
-				r.HTTPStatus = 200
-				r.RTTMs = 20
-				r.SignalL, r.SignalR, r.SignalC, r.SignalK = true, true, true, true
-				return r
-			}(),
-			want: 60,
-		},
-		{
-			name: "yandex index gives full weight",
-			r: func() Result {
-				r := base
-				r.Category = CategoryLiveSite
-				r.HTTPStatus = 200
-				r.RTTMs = 20
-				r.SignalL, r.SignalR, r.SignalC, r.SignalK = true, true, true, true
-				r.GoogleIndex = IndexNo
-				r.YandexIndex = IndexYes
 				return r
 			}(),
 			want: 100,
@@ -272,7 +245,7 @@ func TestComputeScore(t *testing.T) {
 				r.SignalL = true
 				return r
 			}(),
-			want: 54,
+			want: 87,
 		},
 		{
 			name: "suspect stub exact",
@@ -283,7 +256,7 @@ func TestComputeScore(t *testing.T) {
 				r.RTTMs = 20
 				return r
 			}(),
-			want: 29,
+			want: 50,
 		},
 		{
 			name: "stub page high risk tld",
@@ -295,7 +268,7 @@ func TestComputeScore(t *testing.T) {
 				r.Domain = "xxqw.kittenflowers.top"
 				return r
 			}(),
-			want: 4,
+			want: 25,
 		},
 		{
 			name: "redirect exact",
@@ -306,7 +279,7 @@ func TestComputeScore(t *testing.T) {
 				r.RTTMs = 20
 				return r
 			}(),
-			want: 19,
+			want: 30,
 		},
 		{
 			name: "error page exact",
@@ -317,7 +290,7 @@ func TestComputeScore(t *testing.T) {
 				r.RTTMs = 20
 				return r
 			}(),
-			want: 0,
+			want: 10,
 		},
 		{
 			name: "subnet proxy",
@@ -363,7 +336,7 @@ func TestComputeScore(t *testing.T) {
 			want: 0,
 		},
 		{
-			name: "live high risk tld indexed",
+			name: "live high risk tld",
 			r: func() Result {
 				r := base
 				r.Category = CategoryLiveSite
@@ -371,23 +344,9 @@ func TestComputeScore(t *testing.T) {
 				r.RTTMs = 20
 				r.SignalL, r.SignalR, r.SignalC, r.SignalK = true, true, true, true
 				r.Domain = "example.top"
-				r.GoogleIndex = IndexYes
 				return r
 			}(),
 			want: 90,
-		},
-		{
-			name: "live high risk tld non-indexed",
-			r: func() Result {
-				r := base
-				r.Category = CategoryLiveSite
-				r.HTTPStatus = 200
-				r.RTTMs = 20
-				r.SignalL, r.SignalR, r.SignalC, r.SignalK = true, true, true, true
-				r.Domain = "example.top"
-				return r
-			}(),
-			want: 50,
 		},
 	}
 
